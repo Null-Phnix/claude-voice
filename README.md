@@ -19,6 +19,7 @@ You talk to Claude with `/voice`. Now Claude talks back — with real-time karao
 - [Voices](#voices)
 - [Config](#config)
 - [How It Works](#how-it-works)
+- [Summary mode](#summary-mode)
 - [Daemon mode](#daemon-mode)
 - [Multi-terminal routing](#multi-terminal-routing)
 - [Private history and playback controls](#private-history-and-playback-controls)
@@ -51,6 +52,7 @@ So I built a Claude Code **Stop hook**. After every response, the hook fires, st
 - **Per-terminal mute** — `claude-voice mute` silences the current terminal only
 - **Highlight-and-speak hotkey** — select any text in any app, press a key, and the daemon reads it back (Hammerspoon snippet included)
 - **Opt-in private history** — save up to 200 spoken responses locally, replay them, and seek or pause the latest synthesized audio
+- **Summary mode**: Claude ends each reply with a one-line spoken summary and only that line is read; `/voice more` reads the whole reply
 - **Smart filtering**: skips code-heavy responses, removes fenced code and URLs, speaks short inline code and table cells, and supports custom local pronunciations
 - **Playback controls**: stop, pause, and resume from Claude Code; standalone karaoke can also stop on a keypress
 - **Themes** — aurora, ember, violet, mint, mono
@@ -119,6 +121,7 @@ Cloud providers that return MP3 need `ffmpeg` on PATH (`brew install ffmpeg`).
 /voice theme violet        restyle the karaoke UI
 /voice announce on         prefix hook speech with the project folder
 /voice history on          opt in to private local response history
+/voice summary on          speak only Claude's summary line
 /voice voices              list voices for the current provider
 ```
 
@@ -130,6 +133,7 @@ The command runs instantly (it executes before the prompt is sent) and Claude ju
 /voice stop                      stop the current response
 /voice pause                     pause at the current position
 /voice resume                    continue playback
+/voice more                      read the whole of the last reply
 /voice session off               silence this Claude Code session
 /voice session voice af_heart    override its voice
 /voice session provider kokoro   override its provider
@@ -171,6 +175,7 @@ claude-voice volume 80%         # volume
 claude-voice theme ember        # UI theme
 claude-voice announce on | off  # identify the project before hook speech
 claude-voice clip               # speak the clipboard (bind to a hotkey)
+claude-voice summary on | off   # speak only Claude's summary line
 claude-voice history on | off   # opt in/out of private response history
 claude-voice history [count]    # list saved responses (newest first)
 claude-voice replay [n]         # replay one (1 = latest, without duplicating it)
@@ -213,6 +218,7 @@ claude-voice --no-daemon "text" # bypass the daemon; speak in-process
   "chime": true,
   "announce_project": false,
   "history_enabled": false,
+  "summary_mode": false,
   "use_daemon": true,
   "min_chars": 30,
   "max_chars": 8000,
@@ -235,6 +241,25 @@ claude-voice --no-daemon "text" # bypass the daemon; speak in-process
 4. The hook hands the text to the **daemon** (spawning it if needed), which synthesizes with the active provider
 5. Hooks play audio without changing Claude Code's display; standalone terminal runs can show word highlighting. ElevenLabs uses character timestamps, while other providers estimate timings.
 6. Playback supports stop, pause and resume. When standalone karaoke is enabled, a keypress interrupts and the display cleans up afterward.
+
+---
+
+## Summary mode
+
+Long replies take minutes to hear. Summary mode reads a short version and leaves the detail on screen:
+
+```bash
+claude-voice summary on      # or /voice summary on inside Claude Code
+```
+
+- A synchronous UserPromptSubmit hook adds one instruction to each prompt: end the reply with a line that starts with 🔊 and sums it up in one or two plain sentences. It prints nothing while summary mode is off. Starting Python costs about 0.2 seconds per prompt.
+- The Stop hook speaks only that line. The line also shows in the terminal.
+- When Claude leaves the line out, the first paragraph of prose is spoken.
+- A reply that is mostly code is still spoken by its summary line, where the normal mode skips it.
+- `/voice more` reads the whole of the last reply in that terminal, even when the terminal is muted or the reply was too short or too code-heavy to speak. The daemon keeps the reply in memory only, so it is gone after the daemon exits.
+- With history on, summary mode saves the spoken summary line, not the whole reply.
+
+Installs from before summary mode need `claude-voice setup` once more to add the prompt hook. `claude-voice summary on` warns when it is missing.
 
 ---
 
@@ -291,7 +316,7 @@ Prefer Hammerspoon? [`integrations/hammerspoon-snippet.lua`](integrations/hammer
 ## Current Pain Points
 
 1. **It's one file and it's getting big** — `claude_voice.py` now handles six providers, a daemon, routing, rendering, and the CLI. Still "one file" by design, but it's pushing it.
-2. **Code-heavy responses get skipped** — If a response is >50% inside code fences, the hook skips it. Correct, but the heuristic is crude and sometimes skips useful explanations that include code examples.
+2. **Code-heavy responses get skipped** — If a response is >50% inside code fences, the hook skips it. Correct, but the heuristic is crude and sometimes skips useful explanations that include code examples. Summary mode avoids this: it speaks the summary line of a code-heavy reply.
 3. **Estimated karaoke timing on most providers** — Only ElevenLabs returns real word timestamps. Kokoro/OpenAI/Grok timing is length-weighted estimation; good, not perfect.
 4. **Grok output format is undocumented** — xAI's TTS docs don't specify the audio container, so we sniff it (WAV natively, anything else via ffmpeg). Works, but it's a guess until they document it.
 5. **Terminal compatibility** — Works on Kitty, Ghostty, Alacritty, iTerm2. Windows Terminal? Probably not.
