@@ -44,6 +44,14 @@ class VoiceRuleTests(unittest.TestCase):
         self.assertTrue(rule["enabled"])
         self.assertEqual(rule["voice"], "bm_george")
 
+    def test_save_writes_its_temp_file_beside_the_sessions_file(self):
+        # os.replace fails across filesystems, and RUNTIME_DIR may be on another one.
+        elsewhere = os.path.join(self.root, "runtime")
+        with mock.patch.object(cv, "RUNTIME_DIR", elsewhere):
+            cv._save_sessions({"s1": {"enabled": True, "t": time.time()}})
+        self.assertFalse(os.path.exists(elsewhere))
+        self.assertEqual(cv._load_sessions()["s1"]["enabled"], True)
+
     def test_stale_session_overrides_expire(self):
         cv._save_sessions({"s1": {"enabled": True, "t": time.time() - cv.SESSION_TTL - 1}})
         rule = cv.voice_rule(self.cfg, "s1", os.path.join(self.root, "proj"))
