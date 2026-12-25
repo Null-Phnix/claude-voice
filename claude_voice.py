@@ -578,6 +578,17 @@ def play_chime_end():
 
 # ── streaming playback ──
 
+PA_INVALID_SAMPLE_RATE = -9997  # PortAudio's paInvalidSampleRate
+
+
+def _resample(audio, src: int, dst: int):
+    """Linear resampling, enough for speech. Returns audio unchanged when src == dst."""
+    if src == dst or not len(audio):
+        return audio
+    n = max(1, round(len(audio) * dst / src))
+    return np.interp(np.arange(n) * (src / dst), np.arange(len(audio)), audio).astype(np.float32)
+
+
 class Player:
     """Plays a buffer that keeps growing while synthesis runs.
 
@@ -587,7 +598,8 @@ class Player:
     """
 
     def __init__(self, rate: int = SAMPLE_RATE):
-        self.rate = rate
+        self.rate = rate         # rate of the buffer and the output stream
+        self._src_rate = rate    # rate the provider appends audio at
         self.paused = False
         self.stopped = False
         self.drained = threading.Event()
@@ -613,7 +625,8 @@ class Player:
         audio = np.asarray(audio, dtype=np.float32).reshape(-1)
         with self._lock:
             if rate and not len(self._buf):
-                self.rate = rate
+                self.rate = self._src_rate = rate
+            audio = _resample(audio, self._src_rate, self.rate)
             self._buf = np.concatenate([self._buf, audio])
         if not self.stopped:
             self._ensure_stream()
@@ -675,11 +688,30 @@ class Player:
                 if self._input_done:
                     self.drained.set()
                 return
-            stream = sd.OutputStream(samplerate=self.rate, channels=1, dtype="float32",
-                                     callback=self._callback)
+            try:
+                stream = self._open_stream()
+            except sd.PortAudioError as e:
+                # A raw ALSA device (HDMI, for example) takes only its own
+                # rates, such as 44100 and 48000, not espeak's 22050.
+                if e.args[1:2] != (PA_INVALID_SAMPLE_RATE,):
+                    raise
+                self._convert_buffer(int(sd.query_devices(kind="output")["default_samplerate"]))
+                stream = self._open_stream()
             self._stream = stream
         stream.start()
         threading.Thread(target=self._close_when_done, args=(stream,), daemon=True).start()
+
+    def _open_stream(self):
+        return sd.OutputStream(samplerate=self.rate, channels=1, dtype="float32",
+                               callback=self._callback)
+
+    def _convert_buffer(self, rate: int) -> None:
+        """Resample the buffer to rate; later appends follow. Caller holds the lock.
+
+        Runs only before the first stream opens, while the cursor is still 0.
+        """
+        self._buf = _resample(self._buf, self.rate, rate)
+        self.rate = rate
 
     def _close_when_done(self, stream) -> None:
         # Paused streams stay open (emitting silence) so resume is instant.
@@ -1651,10 +1683,12 @@ def _load_sessions() -> dict:
 
 
 def _save_sessions(sessions: dict) -> None:
-    os.makedirs(RUNTIME_DIR, mode=0o700, exist_ok=True)
+    # The temp file sits beside its target: os.replace cannot cross filesystems.
+    folder = os.path.dirname(SESSIONS_PATH)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
     tmp = None
     try:
-        with tempfile.NamedTemporaryFile(mode="w", dir=RUNTIME_DIR,
+        with tempfile.NamedTemporaryFile(mode="w", dir=folder,
                                          prefix="sessions-", delete=False) as f:
             tmp = f.name
             json.dump(sessions, f, indent=2)
@@ -1665,7 +1699,7 @@ def _save_sessions(sessions: dict) -> None:
 
 
 def _update_session(session_id: str, verb: str, value: str | None = None) -> None:
-    os.makedirs(RUNTIME_DIR, mode=0o700, exist_ok=True)
+    os.makedirs(os.path.dirname(SESSIONS_PATH), mode=0o700, exist_ok=True)
     fd = os.open(SESSIONS_PATH + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
     with os.fdopen(fd, "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
