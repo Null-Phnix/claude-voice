@@ -26,6 +26,7 @@ Commands:
     claude-voice volume <x>         Volume 0.0 - 1.0
     claude-voice theme <name>       UI theme (aurora/ember/violet/mint/mono)
     claude-voice clip               Speak the clipboard (bind to a hotkey)
+    claude-voice summary on | off   Speak only Claude's summary line
     claude-voice history on | off   Opt in/out of private response history
     claude-voice history [count]    List recent saved responses
     claude-voice replay [n]         Replay a saved response (1 = latest)
@@ -85,6 +86,16 @@ WINDOW = 8
 MIN_CHARS = 30
 MAX_CHARS = 8000
 DONE_PAUSE = 0.5
+
+# Summary mode: Claude ends each reply with one line that starts with this
+# marker, and the Stop hook speaks only that line.
+SUMMARY_MARKER = "🔊"
+SUMMARY_INSTRUCTION = (
+    f"claude-voice summary mode is on. End your reply with one line that starts with "
+    f"{SUMMARY_MARKER} followed by a spoken summary of one or two plain sentences: what you did "
+    "or found, and anything the user must decide. Text to speech reads that line aloud, so "
+    "write no code, paths, URLs or markdown on it."
+)
 CONFIG_PATH = os.path.expanduser("~/.config/claude-voice/config.json")
 ELEVEN_CACHE_PATH = os.path.expanduser("~/.config/claude-voice/elevenlabs_voices.json")
 SETTINGS_PATH = os.path.expanduser("~/.claude/settings.json")
@@ -280,6 +291,10 @@ _active_tty: str | None = None
 _active_tty_t: float = 0.0
 _muted_ttys: set[str] = set()
 
+# The whole cleaned text of the last hook reply per tty, for `/voice more`.
+# Memory only: replies can hold private project context.
+_last_full_text: dict[str, str] = {}
+
 # Current or most recent Player, kept so the daemon can pause, resume and
 # seek within the last message.
 _player = None
@@ -334,6 +349,9 @@ def default_config() -> dict:
         # Spoken responses may contain private project context. Persistence is
         # intentionally opt-in, even though the file is local and mode 0600.
         "history_enabled": False,
+        # Speak only the summary line Claude is asked to write (see
+        # SUMMARY_INSTRUCTION); `/voice more` reads the whole reply.
+        "summary_mode": False,
         "use_daemon": True,
         "min_chars": MIN_CHARS,
         "max_chars": MAX_CHARS,
@@ -775,6 +793,73 @@ def clean_for_speech(text: str) -> str:
     text = re.sub(r"(?<!\S)-{2,}(?!\S)", " ", text)  # "--" as a dash, not --flags
     text = re.sub(r"\s{2,}", " ", text)
     return text.strip()
+
+
+def split_summary(text: str) -> tuple[str, str]:
+    """Split a reply into (spoken summary, rest of the reply).
+
+    The summary is the last line outside code fences that starts with
+    SUMMARY_MARKER, or "" when there is none. Every marker line is left out
+    of the rest, so `/voice more` never reads the summary twice.
+    """
+    summary, kept, in_fence = "", [], False
+    for line in text.splitlines():
+        bare = line.strip().lstrip("*_> ")  # Claude sometimes bolds or quotes the line
+        if bare.startswith("```"):
+            in_fence = not in_fence
+        elif not in_fence and bare.startswith(SUMMARY_MARKER):
+            summary = bare[len(SUMMARY_MARKER):].strip(" :*_\ufe0f")
+            continue
+        kept.append(line)
+    return summary, "\n".join(kept)
+
+
+def first_paragraph(text: str) -> str:
+    """The first block of prose in a reply, skipping fenced code and headings.
+
+    Summary mode speaks this when Claude left out the summary line.
+    """
+    prose = re.sub(r"```[\s\S]*?```", "", text)
+    for block in re.split(r"\n[ \t]*\n", prose):
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        if lines and not all(ln.startswith("#") for ln in lines):
+            return "\n".join(lines)
+    return ""
+
+
+def _clip_words(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0] + "..."
+
+
+def hook_speech(text: str, cfg: dict, max_chars: int | None) -> tuple[str, str]:
+    """Return (spoken, full) cleaned text for one Stop-hook reply.
+
+    spoken is "" when the reply should stay silent. In summary mode, spoken
+    is Claude's summary line, which always plays, or else the first
+    paragraph. Otherwise spoken is the whole reply, and a reply that is
+    mostly code stays silent. Without a summary line, a reply shorter than
+    min_chars stays silent. full is always the whole reply, even when
+    silent, for `/voice more`. max_chars None means no length limit.
+    """
+    summary, body = split_summary(text)
+    summary = clean_for_speech(summary)  # a line of only a path or URL cleans to ""
+    full = clean_for_speech(body)
+    summary_mode = cfg.get("summary_mode", False)
+    if summary_mode and summary:
+        spoken = summary
+    elif len(full) < cfg.get("min_chars", MIN_CHARS):
+        spoken = ""
+    elif summary_mode:
+        spoken = clean_for_speech(first_paragraph(body))
+    elif is_mostly_code(body):
+        spoken = ""
+    else:
+        spoken = full
+    if max_chars:
+        spoken, full = _clip_words(spoken, max_chars), _clip_words(full, max_chars)
+    return spoken, full
 
 
 # Spoken forms for file extensions and domains after a dot ("main.rs" -> "main dot R S").
@@ -1950,7 +2035,28 @@ def _handle_client(conn: socket.socket) -> None:
             }).encode() + b"\n")
             return
 
-        # op == "speak"
+        if op == "keep":
+            # A reply that stays silent still replaces the last one, so
+            # `/voice more` never reads an older reply.
+            tty_path = req.get("tty_path") or "/dev/tty"
+            if req.get("full_text"):
+                _last_full_text[tty_path] = req["full_text"]
+            else:
+                _last_full_text.pop(tty_path, None)
+            conn.sendall(json.dumps({"ok": True}).encode() + b"\n")
+            return
+
+        if op == "more":
+            # Read the whole of this terminal's last hook reply. The user asked
+            # for it, so it plays like `clip`: past mute and claim gates.
+            full = _last_full_text.get(req.get("tty_path") or "/dev/tty")
+            if not full:
+                conn.sendall(json.dumps({"error": "no reply kept for this terminal yet"}).encode()
+                             + b"\n")
+                return
+            req = {**req, "text": full, "override": True, "record_history": False}
+
+        # op == "speak" (or "more", rewritten above)
         # Config may have changed since daemon start (provider switch, speed,
         # theme, on/off) — always re-read it for a speak request.
         cfg = reload_config()
@@ -1965,6 +2071,10 @@ def _handle_client(conn: socket.socket) -> None:
         if not text.strip():
             conn.sendall(json.dumps({"error": "empty"}).encode() + b"\n")
             return
+
+        # Kept before the gates: a muted terminal can still ask for `/voice more`.
+        if req.get("full_text"):
+            _last_full_text[tty_path] = req["full_text"]
 
         # `override` skips both gates — user-initiated speak (e.g. `clip`) should
         # always run, regardless of which tty is claimed or muted.
@@ -2119,7 +2229,7 @@ def _invoker() -> str:
 
 
 SLASH_TEMPLATE = """---
-description: "Control voice output: stop, pause, resume, session|project on|off|voice <name>, default on|off, on, off, mute, status, pronounce <term> <spoken>, provider <name>, voice <name>, speed <x>, volume <x>, theme <name>, history on|off, voices"
+description: "Control voice output: stop, pause, resume, more, summary on|off, session|project on|off|voice <name>, default on|off, on, off, mute, status, pronounce <term> <spoken>, provider <name>, voice <name>, speed <x>, volume <x>, theme <name>, history on|off, voices"
 allowed-tools: "Bash({invoker} slash:*)"
 ---
 
@@ -2204,6 +2314,9 @@ def cmd_setup(args=None):
 
     # UserPromptSubmit auto-claims the current terminal so a Stop hook in a
     # different tab does not also speak when responses finish simultaneously.
+    # summary-context must run synchronously: Claude Code delivers an async
+    # hook's added context one turn late. It prints nothing while summary
+    # mode is off.
     prompt_hooks = [h for h in hooks.get("UserPromptSubmit", []) if not _is_our_hook(h)]
     prompt_hooks.append({
         "matcher": "",
@@ -2212,6 +2325,10 @@ def cmd_setup(args=None):
             "command": f"{invoker} claim",
             "timeout": 5,
             "async": True,
+        }, {
+            "type": "command",
+            "command": f"{invoker} summary-context",
+            "timeout": 5,
         }],
     })
     hooks["UserPromptSubmit"] = prompt_hooks
@@ -2225,7 +2342,7 @@ def cmd_setup(args=None):
 
     provider = cfg.get("provider", "kokoro")
     print(f"\n  {GREEN}✓{RESET} {BOLD}claude-voice v{VERSION} installed{RESET}")
-    print(f"    {LABEL}hooks{RESET}          Stop (speak) + UserPromptSubmit (claim terminal)")
+    print(f"    {LABEL}hooks{RESET}          Stop (speak) + UserPromptSubmit (claim terminal, summary mode)")
     print(f"    {LABEL}slash command{RESET}  {COMMAND_PATH}  {DIM}→ /voice in Claude Code{RESET}")
     print(f"    {LABEL}config{RESET}         {CONFIG_PATH}")
     print(f"    {LABEL}provider{RESET}       {provider} · {current_voice(cfg, provider)}")
@@ -2276,6 +2393,19 @@ def _hook_installed() -> bool:
     return any(_is_our_hook(h) for h in settings.get("hooks", {}).get("Stop", []))
 
 
+def _summary_hook_warning() -> str:
+    """A note to run setup again when summary mode lacks its prompt hook, else ""."""
+    try:
+        settings = _load_settings()
+    except SettingsError as e:
+        return f"could not check its prompt hook: {e}"
+    prompt_hooks = settings.get("hooks", {}).get("UserPromptSubmit", [])
+    if any("summary-context" in str(h) for h in prompt_hooks):
+        return ""
+    return ("its prompt hook is not installed, so Claude is not asked for a summary line: "
+            "run claude-voice setup again")
+
+
 def cmd_status(args=None):
     cfg = load_config()
     provider = cfg.get("provider", "kokoro")
@@ -2302,6 +2432,8 @@ def cmd_status(args=None):
     print(f"  {LABEL}theme{RESET}      {cfg.get('theme', 'aurora')}")
     history_state = f"{GREEN}on{RESET}" if cfg.get("history_enabled", False) else f"{DIM}off{RESET}"
     print(f"  {LABEL}history{RESET}    {history_state}  {DIM}(private, opt-in){RESET}")
+    summary_state = f"{GREEN}on{RESET}" if cfg.get("summary_mode", False) else f"{DIM}off{RESET}"
+    print(f"  {LABEL}summary{RESET}    {summary_state}  {DIM}(speak Claude's summary line){RESET}")
     print(f"  {LABEL}daemon{RESET}     {daemon_line}")
     print(f"  {LABEL}hook{RESET}       {'installed' if _hook_installed() else RED + 'not installed — run claude-voice setup' + RESET}")
     print(f"  {LABEL}/voice{RESET}     {'installed' if os.path.exists(COMMAND_PATH) else RED + 'not installed — run claude-voice setup' + RESET}")
@@ -2468,6 +2600,24 @@ def cmd_announce(args):
     print(f"  {GREEN}✓{RESET} announce project → {CYAN}{val}{RESET}")
 
 
+def cmd_summary(args):
+    cfg = load_config()
+    if not args:
+        state = "on" if cfg.get("summary_mode", False) else "off"
+        print(f"  summary mode: {CYAN}{state}{RESET}")
+        return
+    val = args[0].lower()
+    if val not in ("on", "off"):
+        print(f"  {RED}✗{RESET} usage: claude-voice summary on|off")
+        return
+    cfg["summary_mode"] = val == "on"
+    save_config(cfg)
+    print(f"  {GREEN}✓{RESET} summary mode → {CYAN}{val}{RESET}")
+    warning = _summary_hook_warning() if val == "on" else ""
+    if warning:
+        print(f"  {YELLOW}!{RESET} {warning}")
+
+
 def cmd_key(args):
     cfg = load_config()
     keyed = [p for p in PROVIDERS if PROVIDERS[p]["needs_key"] or p == "custom"]
@@ -2517,6 +2667,24 @@ def cmd_claim(args=None) -> None:
         return
     _send_to_daemon({"op": "claim", "tty_path": _resolve_tty(), "claim": enabled,
                      "pause": cfg.get("pause_on_prompt", "same")}, timeout=1.0)
+
+
+def cmd_summary_context(args=None) -> None:
+    """UserPromptSubmit hook: in summary mode, ask Claude for a spoken summary line.
+
+    Prints nothing, so adds no context, when summary mode or speech is off,
+    when this session is silent, or for a /voice command.
+    """
+    data = _read_hook_json()
+    cfg = load_config()
+    if (data.get("prompt") or "").lstrip().startswith("/voice"):
+        return
+    if not (cfg.get("summary_mode", False) and cfg.get("enabled", True)):
+        return
+    if not voice_rule(cfg, data.get("session_id"), data.get("cwd"))["enabled"]:
+        return
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                             "additionalContext": SUMMARY_INSTRUCTION}}))
 
 
 def cmd_unclaim(args=None) -> None:
@@ -2847,6 +3015,29 @@ def cmd_doctor(args=None):
 
 # ── /voice slash command backend (plain output, no ANSI) ──
 
+def _keep_full_text(full_text: str) -> None:
+    """Stop hook, silent reply: still replace this terminal's `/voice more` text.
+
+    Skipped when no daemon runs, because then none is kept to go stale.
+    """
+    if _daemon_alive():
+        _send_to_daemon({"op": "keep", "tty_path": _resolve_tty(), "full_text": full_text},
+                        timeout=1.0)
+
+
+def _read_full_reply(cfg: dict, rule: dict) -> str:
+    """Ask the daemon to read this terminal's last whole reply; return a status line."""
+    if not _daemon_alive():
+        return "nothing to read: the daemon keeps the last reply in memory and is not running"
+    provider = resolve_provider(rule["provider"]) if rule["provider"] else None
+    resp = _send_to_daemon({"op": "more", "tty_path": _resolve_tty(), "provider": provider,
+                            "voice": rule["voice"], "render": cfg.get("hook_karaoke", False)},
+                           timeout=3.0)
+    if resp is None:
+        return "error: the daemon did not answer; try claude-voice daemon-status"
+    return resp.get("error") or "reading the full reply"
+
+
 def cmd_slash(args):
     cfg = load_config()
 
@@ -2856,7 +3047,8 @@ def cmd_slash(args):
         return (f"voice is {state} · provider: {provider} · voice: "
                 f"{current_voice(cfg, provider) or 'default'} · speed: {cfg.get('speed', 1.0)}x "
                 f"· volume: {int(cfg.get('volume', 1.0) * 100)}% · theme: {cfg.get('theme', 'aurora')} "
-                f"· history: {'ON' if cfg.get('history_enabled', False) else 'OFF'}")
+                f"· history: {'ON' if cfg.get('history_enabled', False) else 'OFF'} "
+                f"· summary: {'ON' if cfg.get('summary_mode', False) else 'OFF'}")
 
     session_id = os.environ.get("CLAUDE_CODE_SESSION_ID")
     project_dir = _project_key(os.environ.get("CLAUDE_PROJECT_DIR"))
@@ -2946,6 +3138,13 @@ def cmd_slash(args):
             cfg["history_enabled"] = rest[0].lower() == "on"
             save_config(cfg)
             print(f"private response history set to {rest[0].lower()}")
+        elif action == "summary" and rest and rest[0].lower() in ("on", "off"):
+            cfg["summary_mode"] = rest[0].lower() == "on"
+            save_config(cfg)
+            warning = _summary_hook_warning() if cfg["summary_mode"] else ""
+            print(f"summary mode set to {rest[0].lower()}" + (f" — WARNING: {warning}" if warning else ""))
+        elif action == "more":
+            print(_read_full_reply(cfg, voice_rule(cfg, session_id, project_dir)))
         elif action in ("stop", "pause", "resume"):
             if not _daemon_alive():
                 print("nothing is playing")
@@ -2982,7 +3181,8 @@ def cmd_slash(args):
         elif action == "providers":
             print("providers: " + ", ".join(f"{p} ({PROVIDERS[p]['blurb']})" for p in PROVIDERS))
         else:
-            print("usage: /voice [on|off|toggle|mute|unmute|status|stop|pause|resume|pronounce <term> <spoken>|"
+            print("usage: /voice [on|off|toggle|mute|unmute|status|stop|pause|resume|more|summary on|off|"
+                  "pronounce <term> <spoken>|"
                   "session on|off|voice <v>|clear|project on|off|voice <v>|clear|default on|off|"
                   "provider <name>|voice <name>|"
                   "speed <x>|volume <x>|theme <name>|announce on|off|history on|off|voices|providers]")
@@ -3001,7 +3201,9 @@ COMMANDS = {
     "mute": cmd_mute,
     "unmute": cmd_unmute,
     "claim": cmd_claim,
+    "summary-context": cmd_summary_context,
     "unclaim": cmd_unclaim,
+    "summary": cmd_summary,
     "clip": cmd_clip,
     "stop": cmd_stop,
     "history": cmd_history,
@@ -3067,6 +3269,7 @@ def main():
 
     text = None
     hook_mode = False
+    max_chars = None if args.long else cfg.get("max_chars", MAX_CHARS)
     voice = args.voice
     if args.text:
         text = " ".join(args.text)
@@ -3084,30 +3287,29 @@ def main():
                 sys.exit(0)
             rule = voice_rule(cfg, hook.get("session_id"), hook.get("cwd"))
             if not rule["enabled"]:
+                _keep_full_text(hook_speech(extract_hook_text(raw), cfg, max_chars)[1])
                 sys.exit(0)
             if rule["provider"] and not provider:
                 provider = resolve_provider(rule["provider"])
             voice = voice or rule["voice"]
         text = extract_hook_text(raw)
-        if text and is_mostly_code(text):
-            sys.exit(0)
 
     if not text or not text.strip():
         sys.exit(0)
 
-    text = clean_for_speech(text)
-    if not text:
-        sys.exit(0)
-
+    full_text = ""
     if hook_mode:
-        if len(text) < cfg.get("min_chars", MIN_CHARS):
+        text, full_text = hook_speech(text, cfg, max_chars)
+        if not text:
+            _keep_full_text(full_text)
             sys.exit(0)
-        max_chars = cfg.get("max_chars", MAX_CHARS)
-        if not args.long and len(text) > max_chars:
-            text = text[:max_chars].rsplit(" ", 1)[0] + "..."
         if cfg.get("announce_project", False):
             project = os.path.basename(os.getcwd().rstrip("/")) or "root"
             text = f"{project}. {text}"
+    else:
+        text = clean_for_speech(text)
+    if not text:
+        sys.exit(0)
 
     tty_path = _resolve_tty()
     use_daemon = cfg.get("use_daemon", True) and not args.no_daemon
@@ -3124,6 +3326,7 @@ def main():
             "voice": voice,
             "tty_path": tty_path,
             "render": render,
+            "full_text": full_text,
         }, timeout=5.0)
         # "queued" → the daemon is speaking; "skipped" → it deliberately
         # declined (muted / another terminal owns the voice). Either way,
